@@ -42,6 +42,7 @@ import { useI18n } from "@/i18n";
 import { PluginSlot } from "@/plugins";
 import { ModelPickerDialog } from "@/components/ModelPickerDialog";
 import { ModelReloadConfirm } from "@/components/ModelReloadConfirm";
+import ModelRoutingPanel from "@/components/ModelRoutingPanel";
 
 const PERIODS = [
   { label: "7d", days: 7 },
@@ -1314,6 +1315,9 @@ export default function ModelsPage() {
           </Card>
         )}
       </div>
+
+      {/* ── Model Routing Panel ────────────────────────────────────── */}
+      <ModelRoutingPanel />
 
       {loading && !data && (
         <div className="flex items-center justify-center py-24">

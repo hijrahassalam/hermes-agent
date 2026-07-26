@@ -7319,6 +7319,133 @@ def _denormalize_config_from_web(config: Dict[str, Any]) -> Dict[str, Any]:
     return config
 
 
+# ── Model Routing endpoints ───────────────────────────────────────────────
+
+class PresetApply(BaseModel):
+    preset: str  # "premium", "balanced", "cheap_fast"
+
+
+class RoutingChange(BaseModel):
+    provider: str = ""
+    model: str = ""
+    base_url: Optional[str] = None
+
+
+class RoutingPreviewRequest(BaseModel):
+    routes: dict[str, RoutingChange]
+
+
+class RoutingApplyRequest(BaseModel):
+    routes: dict[str, RoutingChange]
+    confirm: bool = False
+
+
+@app.get("/api/model/routing")
+def get_model_routing(profile: Optional[str] = None):
+    """Return unified routing summary: main + delegation + auxiliary + fallback."""
+    try:
+        from hermes_cli.model_routing_config import get_routing_summary
+        with _profile_scope(profile):
+            cfg = load_config()
+        return get_routing_summary(cfg)
+    except Exception:
+        _log.exception("GET /api/model/routing failed")
+        raise HTTPException(status_code=500, detail="Failed to read routing config")
+
+
+@app.get("/api/model/routing/presets")
+def get_routing_presets():
+    """Return available presets with labels and descriptions."""
+    try:
+        from hermes_cli.model_routing_config import PRESETS
+        result = []
+        for key, preset in PRESETS.items():
+            result.append({
+                "key": key,
+                "label": preset.get("label", key),
+                "description": preset.get("description", ""),
+                "routes": preset.get("routes", {}),
+            })
+        return {"presets": result}
+    except Exception:
+        _log.exception("GET /api/model/routing/presets failed")
+        raise HTTPException(status_code=500, detail="Failed to load presets")
+
+
+@app.post("/api/model/routing/preview")
+def preview_routing_changes(body: RoutingPreviewRequest, profile: Optional[str] = None):
+    """Preview diff before applying routing changes. Does NOT write config."""
+    try:
+        from hermes_cli.model_routing_config import compute_routing_diff
+        with _profile_scope(profile):
+            cfg = load_config()
+        routes = {k: v.model_dump(exclude_none=True) for k, v in body.routes.items()}
+        return compute_routing_diff(routes, cfg)
+    except Exception:
+        _log.exception("POST /api/model/routing/preview failed")
+        raise HTTPException(status_code=500, detail="Failed to compute diff")
+
+
+@app.post("/api/model/routing/apply-preset")
+def apply_routing_preset(body: PresetApply, profile: Optional[str] = None):
+    """Apply a preset (Premium/Balanced/Cheap). Only changes role routes, NOT fallback."""
+    try:
+        from hermes_cli.model_routing_config import PRESETS, apply_routing_changes, compute_routing_diff
+
+        preset_key = body.preset.strip().lower()
+        if preset_key not in PRESETS:
+            raise HTTPException(status_code=400, detail=f"Unknown preset: {preset_key}. Available: {list(PRESETS.keys())}")
+
+        preset = PRESETS[preset_key]
+        routes = preset.get("routes", {})
+
+        def _apply():
+            with _profile_scope(profile):
+                cfg = load_config()
+                diff = compute_routing_diff(routes, cfg)
+                if diff["is_noop"]:
+                    return {"success": True, "preset": preset_key, "changes": [], "noop": True}
+                result = apply_routing_changes(routes)
+                result["preset"] = preset_key
+                result["changes"] = diff["changes"]
+                return result
+
+        import asyncio
+        return asyncio.run(asyncio.to_thread(_apply))
+    except HTTPException:
+        raise
+    except Exception:
+        _log.exception("POST /api/model/routing/apply-preset failed")
+        raise HTTPException(status_code=500, detail="Failed to apply preset")
+
+
+@app.put("/api/model/routing")
+def update_routing(body: RoutingApplyRequest, profile: Optional[str] = None):
+    """Apply manual routing changes. Requires confirm=true to write."""
+    try:
+        from hermes_cli.model_routing_config import apply_routing_changes, compute_routing_diff
+
+        routes = {k: v.model_dump(exclude_none=True) for k, v in body.routes.items()}
+
+        if not body.confirm:
+            # Preview only
+            with _profile_scope(profile):
+                cfg = load_config()
+            return compute_routing_diff(routes, cfg)
+
+        def _apply():
+            with _profile_scope(profile):
+                return apply_routing_changes(routes)
+
+        import asyncio
+        return asyncio.run(asyncio.to_thread(_apply))
+    except HTTPException:
+        raise
+    except Exception:
+        _log.exception("PUT /api/model/routing failed")
+        raise HTTPException(status_code=500, detail="Failed to apply routing changes")
+
+
 @app.put("/api/config")
 async def update_config(body: ConfigUpdate, profile: Optional[str] = None):
     try:

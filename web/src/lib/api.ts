@@ -522,6 +522,42 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+  getModelRouting: (profile = getManagementProfile()) =>
+    fetchJSON<RoutingSummaryResponse>(
+      appendProfileParam("/api/model/routing", profile),
+    ),
+  getRoutingPresets: () =>
+    fetchJSON<RoutingPresetsResponse>("/api/model/routing/presets"),
+  previewRoutingChanges: (
+    routes: Record<string, { provider: string; model: string; base_url?: string }>,
+    profile = getManagementProfile(),
+  ) =>
+    fetchJSON<RoutingDiffResponse>(
+      appendProfileParam("/api/model/routing/preview", profile),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ routes }),
+      },
+    ),
+  applyRoutingPreset: (preset: string) =>
+    fetchJSON<RoutingApplyResponse>("/api/model/routing/apply-preset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset }),
+    }),
+  applyRoutingChanges: (
+    routes: Record<string, { provider: string; model: string; base_url?: string }>,
+    profile = getManagementProfile(),
+  ) =>
+    fetchJSON<RoutingApplyResponse>(
+      appendProfileParam("/api/model/routing", profile),
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ routes, confirm: true }),
+      },
+    ),
   saveConfig: (config: Record<string, unknown>, profile = getManagementProfile()) =>
     fetchJSON<{ ok: boolean }>(appendProfileParam("/api/config", profile), {
       method: "PUT",
@@ -2395,6 +2431,62 @@ export interface ModelAssignmentResponse {
    *  Switching main never clears aux pins; this lets the UI warn the user
    *  their helper tasks aren't following the switch. Only set on scope:'main'. */
   stale_aux?: StaleAuxAssignment[];
+}
+
+// ── Model Routing types ──────────────────────────────────────────────────
+
+export interface RoutingRole {
+  key: string;
+  label: string;
+  description: string;
+  provider: string;
+  model: string;
+  base_url: string;
+  source: "config" | "inherits_main";
+  status: "active" | "inherits_main" | "missing_provider" | "unavailable";
+}
+
+export interface RoutingSummaryResponse {
+  main: { provider: string; model: string; base_url: string };
+  roles: RoutingRole[];
+  fallback: {
+    items: { provider: string; model: string; base_url: string }[];
+    source: string;
+  };
+  warnings: { type: string; message: string }[];
+}
+
+export interface RoutingPreset {
+  key: string;
+  label: string;
+  description: string;
+  routes: Record<string, { provider: string; model: string }>;
+}
+
+export interface RoutingPresetsResponse {
+  presets: RoutingPreset[];
+}
+
+export interface RoutingDiffChange {
+  role: string;
+  label: string;
+  old: { provider: string; model: string };
+  new: { provider: string; model: string };
+}
+
+export interface RoutingDiffResponse {
+  changes: RoutingDiffChange[];
+  unchanged: string[];
+  is_noop: boolean;
+}
+
+export interface RoutingApplyResponse {
+  success: boolean;
+  backup_path?: string;
+  changes_applied?: string[];
+  preset?: string;
+  changes?: RoutingDiffChange[];
+  noop?: boolean;
 }
 
 // ── OAuth provider types ────────────────────────────────────────────────
