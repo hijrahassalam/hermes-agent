@@ -8,7 +8,13 @@ from unittest import mock
 import pytest
 
 import hermes_state
-from hermes_state import SCHEMA_SQL, SCHEMA_VERSION, SessionDB
+from hermes_state import (
+    FTS_SQL,
+    FTS_STORAGE_VERSION,
+    SCHEMA_SQL,
+    SCHEMA_VERSION,
+    SessionDB,
+)
 
 
 class _NoFtsCursor(sqlite3.Cursor):
@@ -5783,6 +5789,101 @@ class TestFTSExternalContentMigration:
     """v23 migration: inline-mode FTS tables (v11-v22) are rebuilt as
     external-content tables, and role='tool' rows are excluded from the
     trigram index while remaining searchable via the standard index."""
+
+    def test_v23_rebuild_from_trigram_tool_calls_projection(self, tmp_path):
+        """Optimize a v1 external trigram into v2 without tool_calls."""
+        db_path = tmp_path / "v23-toolcalls.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(SCHEMA_SQL)
+        conn.executescript(FTS_SQL)
+        conn.executescript(
+            """
+            DROP TRIGGER IF EXISTS messages_fts_trigram_insert;
+            DROP TRIGGER IF EXISTS messages_fts_trigram_delete;
+            DROP TRIGGER IF EXISTS messages_fts_trigram_update;
+            DROP TABLE IF EXISTS messages_fts_trigram;
+            DROP VIEW IF EXISTS messages_fts_trigram_src;
+
+            CREATE VIEW messages_fts_trigram_src AS
+                SELECT id, role, content, tool_name, tool_calls
+                FROM messages WHERE role <> 'tool';
+            CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(
+                content, tool_name, tool_calls,
+                content='messages_fts_trigram_src', content_rowid='id',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER messages_fts_trigram_insert AFTER INSERT ON messages
+            WHEN new.role <> 'tool' BEGIN
+                INSERT INTO messages_fts_trigram(rowid, content, tool_name, tool_calls)
+                VALUES (new.id, new.content, new.tool_name, new.tool_calls);
+            END;
+            CREATE TRIGGER messages_fts_trigram_delete AFTER DELETE ON messages
+            WHEN old.role <> 'tool' BEGIN
+                INSERT INTO messages_fts_trigram(
+                    messages_fts_trigram, rowid, content, tool_name, tool_calls
+                ) VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls);
+            END;
+            CREATE TRIGGER messages_fts_trigram_update AFTER UPDATE ON messages
+            WHEN old.role <> 'tool' BEGIN
+                INSERT INTO messages_fts_trigram(
+                    messages_fts_trigram, rowid, content, tool_name, tool_calls
+                ) VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls);
+                INSERT INTO messages_fts_trigram(rowid, content, tool_name, tool_calls)
+                VALUES (new.id, new.content, new.tool_name, new.tool_calls);
+            END;
+            """
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO state_meta(key, value) "
+            "VALUES('fts_storage_version', '1')"
+        )
+        conn.execute(
+            "INSERT INTO sessions(id, source, started_at) VALUES('s1', 'cli', ?)",
+            (time.time(),),
+        )
+        conn.execute(
+            "INSERT INTO messages(session_id, timestamp, role, content, tool_name, tool_calls) "
+            "VALUES('s1', ?, 'assistant', 'deployment complete', 'legacyTool', ?)",
+            (time.time(), '{"arguments":"UNIQUE_TOOLCALL_TOKEN_43701"}'),
+        )
+        conn.commit()
+        assert conn.execute(
+            "SELECT 1 FROM messages_fts_trigram "
+            "WHERE messages_fts_trigram MATCH 'UNIQUE_TOOLCALL_TOKEN_43701'"
+        ).fetchone()
+        conn.close()
+
+        db = SessionDB(db_path=db_path)
+        try:
+            assert db.fts_optimize_available() is True
+            assert db.get_meta("fts_storage_version") == "1"
+            assert db.optimize_fts_storage(vacuum=False)["ok"] is True
+            assert db.get_meta("fts_storage_version") == str(FTS_STORAGE_VERSION)
+            trigram_sql = db._conn.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type='table' AND name='messages_fts_trigram'"
+            ).fetchone()[0]
+            trigger_sql = db._conn.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type='trigger' AND name='messages_fts_trigram_update'"
+            ).fetchone()[0]
+            assert "tool_calls" not in trigram_sql
+            assert "tool_calls" not in trigger_sql
+            assert db._conn.execute(
+                "SELECT 1 FROM messages_fts_trigram "
+                "WHERE messages_fts_trigram MATCH 'deployment'"
+            ).fetchone()
+            assert not db._conn.execute(
+                "SELECT 1 FROM messages_fts_trigram "
+                "WHERE messages_fts_trigram MATCH 'UNIQUE_TOOLCALL_TOKEN_43701'"
+            ).fetchone()
+            assert len(db.search_messages("UNIQUE_TOOLCALL_TOKEN_43701")) == 1
+            db._conn.execute(
+                "INSERT INTO messages_fts_trigram(messages_fts_trigram, rank) "
+                "VALUES('integrity-check', 1)"
+            )
+        finally:
+            db.close()
 
     @staticmethod
     def _build_v22_db(db_path):
