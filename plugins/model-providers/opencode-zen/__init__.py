@@ -140,6 +140,10 @@ opencode_go = OpenCodeGoProfile(
     aliases=("opencode_go", "go", "opencode-go-sub"),
     env_vars=("OPENCODE_GO_API_KEY",),
     base_url="https://opencode.ai/zen/go/v1",
+    default_headers={
+        "User-Agent": "hermes-agent/opencode-go",
+        "x-opencode-session": "hermes-agent-opencode-go",
+    },
     default_aux_model="glm-5",
 )
 
