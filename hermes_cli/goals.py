@@ -700,6 +700,42 @@ def _goal_judge_max_tokens() -> int:
     return DEFAULT_JUDGE_MAX_TOKENS
 
 
+def _goal_judge_config_hint() -> str:
+    """Render the *resolved* goal_judge routing for the auto-pause messages.
+
+    Both auto-pause messages used to print a hardcoded example
+    (``provider: deepseek`` / ``model: deepseek-v4-flash``). Users read that
+    as "my judge is pinned to deepseek" even when no ``auxiliary.goal_judge``
+    override existed at all and the task resolved to the main chat model —
+    sending them chasing a provider that was never in play.
+
+    Render what is actually configured: the task's provider/model (``auto``
+    means "follow the active main model") plus how many fallback candidates
+    are declared, so the message points at the real routing. Never raises —
+    a broken config file must not break the pause path.
+    """
+    provider, model, chain_len = "auto", "", 0
+    try:
+        from hermes_cli.config import load_config
+
+        task_cfg = (load_config().get("auxiliary") or {}).get("goal_judge") or {}
+        provider = str(task_cfg.get("provider") or "auto").strip() or "auto"
+        model = str(task_cfg.get("model") or "").strip()
+        chain = task_cfg.get("fallback_chain")
+        chain_len = len(chain) if isinstance(chain, list) else 0
+    except Exception:
+        pass
+
+    lines = ["  auxiliary:", "    goal_judge:", f"      provider: {provider}"]
+    if model:
+        lines.append(f"      model: {model}")
+    if provider == "auto":
+        lines.append("      # auto = follows the active main model")
+    if chain_len:
+        lines.append(f"      fallback_chain: {chain_len} candidate(s)")
+    return "\n".join(lines)
+
+
 def _parse_judge_response(raw: str) -> Tuple[str, str, bool, Optional[Dict[str, Any]]]:
     """Parse the judge's reply. Fail-open on unusable output.
 
@@ -1529,12 +1565,9 @@ class GoalManager:
                 "message": (
                     f"⏸ Goal paused — judge API returned errors "
                     f"({state.consecutive_transport_failures} turns). "
-                    "Check the goal_judge provider/key in ~/.hermes/config.yaml:\n"
-                    "  auxiliary:\n"
-                    "    goal_judge:\n"
-                    "      provider: deepseek\n"
-                    "      model: deepseek-v4-flash\n"
-                    "Then /goal resume to continue."
+                    "Current goal_judge routing in ~/.hermes/config.yaml:\n"
+                    f"{_goal_judge_config_hint()}\n"
+                    "Fix that provider/key, then /goal resume to continue."
                 ),
             }
 
@@ -1559,11 +1592,8 @@ class GoalManager:
                 "message": (
                     f"⏸ Goal paused — the judge model ({state.consecutive_parse_failures} turns) "
                     "isn't returning the required JSON verdict. Route the judge to a stricter "
-                    "model in ~/.hermes/config.yaml:\n"
-                    "  auxiliary:\n"
-                    "    goal_judge:\n"
-                    "      provider: openrouter\n"
-                    "      model: google/gemini-3-flash-preview\n"
+                    "model in ~/.hermes/config.yaml. Current routing:\n"
+                    f"{_goal_judge_config_hint()}\n"
                     "Then /goal resume to continue."
                 ),
             }
