@@ -69,6 +69,162 @@ def test_fill_first_selection_skips_recently_exhausted_entry(tmp_path, monkeypat
     assert pool.current().id == "cred-2"
 
 
+def test_fill_first_selection_skips_disabled_entry_without_removing_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    _write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "credential_pool": {
+                "openai-codex": [
+                    {
+                        "id": "cred-disabled",
+                        "label": "paused-account",
+                        "auth_type": "oauth",
+                        "priority": 0,
+                        "source": "manual:device_code",
+                        "access_token": "keep-access",
+                        "refresh_token": "keep-refresh",
+                        "enabled": False,
+                    },
+                    {
+                        "id": "cred-active",
+                        "label": "active-account",
+                        "auth_type": "oauth",
+                        "priority": 1,
+                        "source": "manual:device_code",
+                        "access_token": "active-access",
+                    },
+                ]
+            },
+        },
+    )
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openai-codex")
+    selected = pool.select()
+    entries = pool.entries()
+
+    assert selected is not None
+    assert selected.id == "cred-active"
+    assert entries[0].id == "cred-disabled"
+    assert entries[0].enabled is False
+    assert entries[0].access_token == "keep-access"
+    assert entries[0].refresh_token == "keep-refresh"
+    persisted = json.loads((tmp_path / "hermes" / "auth.json").read_text())
+    paused = persisted["credential_pool"]["openai-codex"][0]
+    assert paused["enabled"] is False
+    assert paused["access_token"] == "keep-access"
+    assert paused["refresh_token"] == "keep-refresh"
+
+
+def test_disabled_entry_never_reaches_refresh_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    _write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "credential_pool": {
+                "openrouter": [
+                    {
+                        "id": "paused",
+                        "label": "paused",
+                        "auth_type": "oauth",
+                        "priority": 0,
+                        "source": "manual",
+                        "access_token": "paused-token",
+                        "enabled": False,
+                    },
+                    {
+                        "id": "active",
+                        "label": "active",
+                        "auth_type": "api_key",
+                        "priority": 1,
+                        "source": "manual",
+                        "access_token": "active-token",
+                    },
+                ]
+            },
+        },
+    )
+
+    from agent.credential_pool import load_pool
+
+    pool = load_pool("openrouter")
+
+    def needs_refresh(entry):
+        if entry.id == "paused":
+            raise AssertionError("disabled entry reached refresh checks")
+        return False
+
+    monkeypatch.setattr(pool, "_entry_needs_refresh", needs_refresh)
+    selected = pool.select()
+    assert selected is not None
+    assert selected.id == "active"
+
+
+def test_round_robin_keeps_disabled_position_stable(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    _write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "credential_pool": {
+                "openrouter": [
+                    {"id": "paused", "label": "paused", "auth_type": "api_key", "priority": 0, "source": "manual", "access_token": "paused", "enabled": False},
+                    {"id": "first", "label": "first", "auth_type": "api_key", "priority": 1, "source": "manual", "access_token": "first"},
+                    {"id": "second", "label": "second", "auth_type": "api_key", "priority": 2, "source": "manual", "access_token": "second"},
+                ]
+            },
+        },
+    )
+    (tmp_path / "hermes" / "config.yaml").write_text(
+        "credential_pool_strategies:\n  openrouter: round_robin\n"
+    )
+
+    from agent.credential_pool import load_pool
+
+    first_pool = load_pool("openrouter")
+    first_selected = first_pool.select()
+    assert first_selected is not None
+    assert first_selected.id == "first"
+    assert [entry.id for entry in first_pool.entries()] == ["paused", "second", "first"]
+
+    second_pool = load_pool("openrouter")
+    second_selected = second_pool.select()
+    assert second_selected is not None
+    assert second_selected.id == "second"
+    assert [entry.id for entry in second_pool.entries()][0] == "paused"
+
+
+def test_legacy_entry_defaults_to_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    _write_auth_store(
+        tmp_path,
+        {
+            "version": 1,
+            "credential_pool": {
+                "openrouter": [{
+                    "id": "legacy",
+                    "label": "legacy-account",
+                    "auth_type": "api_key",
+                    "priority": 0,
+                    "source": "manual",
+                    "access_token": "legacy-key",
+                }]
+            },
+        },
+    )
+
+    from agent.credential_pool import load_pool
+
+    selected = load_pool("openrouter").select()
+    assert selected is not None
+    assert selected.id == "legacy"
+    assert selected.enabled is True
+
+
 def test_select_clears_expired_exhaustion(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     _write_auth_store(

@@ -170,6 +170,10 @@ class PooledCredential:
     priority: int
     source: str
     access_token: str
+    # A user-controlled pause switch. Disabled entries remain fully persisted
+    # (including refresh material and priority) but never participate in
+    # selection, refresh, or quota-recovery probes until explicitly re-enabled.
+    enabled: bool = True
     refresh_token: Optional[str] = None
     last_status: Optional[str] = None
     last_status_at: Optional[float] = None
@@ -195,6 +199,9 @@ class PooledCredential:
             self.access_token,
             self.auth_type,
         )
+        # Fail open for legacy/invalid payloads so adding this field cannot
+        # unexpectedly disable credentials written by older Hermes versions.
+        self.enabled = self.enabled is not False
 
     def __getattr__(self, name: str):
         if name in _EXTRA_KEYS:
@@ -205,6 +212,9 @@ class PooledCredential:
     def from_dict(cls, provider: str, payload: Dict[str, Any]) -> "PooledCredential":
         field_names = {f.name for f in fields(cls) if f.name != "provider"}
         data = {k: payload.get(k) for k in field_names if k in payload}
+        # Only a literal JSON false pauses an entry. Missing or malformed legacy
+        # values fail open and therefore cannot disable a credential by accident.
+        data["enabled"] = payload.get("enabled", True) is not False
         # Rehydrated last_status_at may be an ISO string from to_dict() — normalize to float epoch
         if "last_status_at" in data and isinstance(data["last_status_at"], str):
             data["last_status_at"] = _parse_absolute_timestamp(data["last_status_at"])
@@ -1612,6 +1622,11 @@ class CredentialPool:
         entries_to_prune: List[str] = []
         available: List[PooledCredential] = []
         for entry in self._entries:
+            # A paused credential remains logged in and keeps its exact pool
+            # position, but must not perform any token sync, refresh, recovery
+            # probe, or runtime selection while disabled.
+            if not entry.enabled:
+                continue
             # Borrowed credentials persist as metadata-only references and are
             # hydrated from their live source on load.  A stale duplicate row
             # can remain unhydrated; never lease or select it as an empty key.
@@ -1772,12 +1787,25 @@ class CredentialPool:
 
         if self._strategy == STRATEGY_ROUND_ROBIN and len(available) > 1:
             entry = available[0]
-            rotated = [candidate for candidate in self._entries if candidate.id != entry.id]
-            rotated.append(replace(entry, priority=len(self._entries) - 1))
-            self._entries = [replace(candidate, priority=idx) for idx, candidate in enumerate(rotated)]
+            # Rotate only entries that are currently eligible. Disabled and
+            # exhausted rows stay in their exact pool positions, so resuming a
+            # paused credential restores the operator-defined order.
+            available_ids = {candidate.id for candidate in available}
+            available_positions = [
+                index for index, candidate in enumerate(self._entries)
+                if candidate.id in available_ids
+            ]
+            rotated_available = [*available[1:], entry]
+            rotated = list(self._entries)
+            for index, candidate in zip(available_positions, rotated_available):
+                rotated[index] = candidate
+            self._entries = [
+                replace(candidate, priority=index)
+                for index, candidate in enumerate(rotated)
+            ]
             self._persist()
             self._current_id = entry.id
-            return self._current_unlocked() or entry
+            return entry
 
         entry = available[0]
         self._current_id = entry.id
